@@ -26,4 +26,22 @@ int main(void){
     assert(retro_unserialize(&snapshot,sizeof snapshot));assert(song.patterns[1][1][1].key==1);
     hit(1,song.patterns[1][1][1]);int audible=0;
     for(int i=0;i<1000;i++)if(mix())audible++;assert(audible);
+
+    assert(offsetof(struct Song,extra)==392);
+    tap(SELECT);tap(SELECT);assert(track==2);
+    tap(X);tap(UP);tap(A);assert(lane(0,2)[0].on && lane(0,2)[0].mode==1);
+    tap(SELECT);tap(UP);tap(X);tap(A);assert(lane(0,3)[0].key==1 && lane(0,3)[0].mode==1);
+    tap(SELECT);assert(track==0);
+    for(unsigned t=0;t<4;t++){
+        for(unsigned k=0;k<(t==3?4:13);k++){
+            silence();hit(t,(struct Event){1,k,0});int energy=0;
+            for(int i=0;i<256;i++)energy+=abs(mix());
+            assert(energy>0);
+        }
+    }
+    for(unsigned t=0;t<4;t++)lane(0,t)[0]=(struct Event){1,0,0};
+    silence();step=0;trigger();assert(limit && remaining && bass_left && drums[0].left);
+    assert(retro_serialize(&snapshot,sizeof snapshot));defaults();
+    assert(retro_unserialize(&snapshot,sizeof snapshot));assert(lane(0,3)[0].on);
+    assert(retro_unserialize(&snapshot,392));assert(lane(0,0)[0].on && lane(1,1)[1].key==1 && !lane(0,3)[0].on);
 }

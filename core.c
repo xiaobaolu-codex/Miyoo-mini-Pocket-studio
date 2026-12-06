@@ -45,12 +45,30 @@ static struct Song {
     uint32_t magic;
     uint16_t bpm;
     struct Event patterns[4][2][16];
+    uint16_t legacy_padding;
+    struct Event extra[4][2][16];
 } song;
+static struct Event *lane(unsigned pattern,unsigned instrument){
+    return instrument<2?song.patterns[pattern][instrument]:song.extra[pattern][instrument-2];
+}
+static const char titles[][14]={"SAMPLER","LEAD SYNTH","SUB BASS","RHYTHM"};
+static const char short_names[][5]={"SAMP","LEAD","BASS","DRUM"};
+static const unsigned accents[]={lime,orange,0x867f,0xeb36};
+static const char bass_names[][8]={"ROUND","BUZZ","HOLLOW"};
+static const char drum_names[][8]={"KICK","SNARE","HAT","CLAVE"};
+static unsigned bass_phase,bass_pitch,bass_left,bass_mode;
+struct Drum {unsigned phase,left,duration;};
+static struct Drum drums[4];
+static uint32_t noise;
 static uint8_t wave[96000*40*2];
 static unsigned length, rate, track, bank, cursor, step, elapsed, frame, previous, quit_hold;
 static int playing;
-static struct Event brush[2];
+static struct Event brush[4];
 static unsigned index_pcm, fraction, limit, increment, phase, pitch, remaining, timbre;
+static void silence(void){
+    remaining=limit=bass_left=0;
+    for(int i=0;i<4;i++)drums[i].left=0;
+}
 static uint16_t le16(const uint8_t *p){return p[0]|((unsigned)p[1]<<8);}
 static uint32_t le32(const uint8_t *p){return le16(p)|((uint32_t)le16(p+2)<<16);}
 static bool load_wave(const uint8_t *p,size_t n){
@@ -89,8 +107,14 @@ static void hit(unsigned instrument,struct Event e){
             index_pcm=0;limit=length;increment=rate*ratios[e.key%13]/32000;
         }
         fraction=0;
-    }else{
+    }else if(instrument==1){
         phase=0;pitch=8573u*ratios[e.key%13];remaining=9600;timbre=e.mode%3;
+    }else if(instrument==2){
+        bass_phase=0;bass_pitch=2143u*ratios[e.key%13];bass_left=12800;bass_mode=e.mode%3;
+    }else{
+        static const unsigned durations[]={7200,4800,1800,2800};
+        unsigned k=e.key%4, duration=durations[k]*(1+e.mode%2);
+        drums[k]=(struct Drum){0,duration,duration};
     }
 }
 static int mix(void){
@@ -107,31 +131,54 @@ static int mix(void){
         value+=osc*(int)envelope/38400;
         phase+=pitch;remaining--;
     }
-    return value;
+    if(bass_left){
+        int ramp=(int)(bass_phase>>16)-32768;
+        int triangle=32767-2*(ramp<0?-ramp:ramp);
+        int osc=bass_mode==0?triangle:bass_mode==1?(triangle+ramp)/2:(triangle+(ramp<0?-24000:24000))/2;
+        unsigned attack=12800-bass_left;
+        value+=osc*(int)(attack<64?attack*200:bass_left)/65536;
+        bass_phase+=bass_pitch;bass_left--;
+    }
+    for(unsigned k=0;k<4;k++){
+        struct Drum *d=&drums[k];
+        if(!d->left)continue;
+        int ramp=(int)(d->phase>>16)-32768;
+        int tone=32767-2*(ramp<0?-ramp:ramp);
+        noise=noise*1664525u+1013904223u;
+        int hiss=(int)(noise>>16)-32768;
+        int osc=k==2?hiss:k==1?(2*hiss+tone)/3:tone;
+        unsigned age=d->duration-d->left;
+        unsigned envelope=age<32?age*d->duration/32:d->left;
+        value+=osc*(int)envelope/(int)(d->duration*6);
+        static const unsigned tuning[]={6900000,26900000,0,168000000};
+        d->phase+=tuning[k]+(k==0 && age<640?(640-age)*54000:0);
+        d->left--;
+    }
+    return value>32767?32767:value< -32768?-32768:value;
 }
 static void trigger(void){
-    for(int t=0;t<2;t++)if(song.patterns[bank][t][step].on)hit(t,song.patterns[bank][t][step]);
+    for(int t=0;t<4;t++)if(lane(bank,t)[step].on)hit(t,lane(bank,t)[step]);
 }
 static void draw(void){
-    unsigned accent=track?orange:lime;
+    unsigned accent=accents[track];
     box(0,0,640,480,bg);
     label(20,18,"POCKET STUDIO",4,ink);
     label(365,24,playing?"PLAY":"STOP",2,accent);
     number(440,24,song.bpm,ink);label(485,24,"BPM",2,muted);
     label(550,24,"PAT",2,muted);number(600,24,bank+1,ink);
     box(20,78,600,92,panel);box(20,78,6,92,accent);
-    label(40,92,track?"LEAD SYNTH":"SAMPLER",4,accent);
+    label(40,92,titles[track],4,accent);
     struct Event e=brush[track];
-    label(40,140,track?patches[e.mode]:e.mode?"PITCHED":"SLICE",2,ink);
-    if(track || e.mode)label(180,140,notes[e.key],2,ink);else number(180,140,e.key+1,ink);
-    for(int t=0;t<2;t++){
-        int y=210+t*55;
-        label(20,y+7,t?"LEAD":"SAMP",2,t==track?ink:muted);
+    label(40,140,track==3?(e.mode?"LONG":"SHORT"):track==2?bass_names[e.mode]:track==1?patches[e.mode]:e.mode?"PITCHED":"SLICE",2,ink);
+    if(track==3)label(180,140,drum_names[e.key],2,ink);else if(track || e.mode)label(180,140,notes[e.key],2,ink);else number(180,140,e.key+1,ink);
+    for(int t=0;t<4;t++){
+        int y=183+t*38;
+        label(20,y+7,short_names[t],2,t==track?ink:muted);
         for(unsigned c=0;c<16;c++){
             int x=90+33*c;
             if(t==track && c==cursor)box(x-2,y-2,32,34,ink);
-            box(x,y,28,30,song.patterns[bank][t][c].on?(t?orange:lime):c/4%2?line:panel);
-            if(playing && c==step)box(x,y+35,28,3,ink);
+            box(x,y,28,30,lane(bank,t)[c].on?accents[t]:c/4%2?line:panel);
+            if(playing && c==step)box(x,y+32,28,3,ink);
         }
     }
     label(20,340,"LEFT RIGHT STEP    UP DOWN NOTE OR SLICE",2,ink);
@@ -145,19 +192,19 @@ static void buttons(void){
     unsigned press=held & ~previous;previous=held;
 #define TAP(k) (press & (1u<<(k)))
     if(held&(1u<<L2)){if(++quit_hold==75)env(7,0);}else quit_hold=0;
-    if(TAP(SELECT))track^=1;
+    if(TAP(SELECT))track=(track+1)%4;
     if(TAP(R2))bank=(bank+1)%4;
     if(TAP(L) && song.bpm>40)song.bpm--;
     if(TAP(R) && song.bpm<240)song.bpm++;
     cursor=(cursor+16+!!TAP(RIGHT)-!!TAP(LEFT))%16;
     struct Event *e=&brush[track];
-    if(TAP(X))e->mode=(e->mode+1)%(track?3:2);
-    int keys=track || e->mode?13:8;
+    if(TAP(X))e->mode=(e->mode+1)%(track==1 || track==2?3:2);
+    int keys=track==3?4:track || e->mode?13:8;
     e->key=(e->key+keys+!!TAP(UP)-!!TAP(DOWN))%keys;
-    if(TAP(A))song.patterns[bank][track][cursor]=*e;
-    if(TAP(Y))song.patterns[bank][track][cursor].on=0;
+    if(TAP(A))lane(bank,track)[cursor]=*e;
+    if(TAP(Y))lane(bank,track)[cursor].on=0;
     if(TAP(A)||TAP(B)||TAP(UP)||TAP(DOWN)||TAP(X))hit(track,*e);
-    if(TAP(START)){playing=!playing;elapsed=step=0;if(playing)trigger();else{remaining=limit=0;}}
+    if(TAP(START)){playing=!playing;elapsed=step=0;if(playing)trigger();else silence();}
 }
 void retro_run(void){
     if(song.magic!=MAGIC || song.bpm<40 || song.bpm>240)defaults();
@@ -173,7 +220,8 @@ void retro_run(void){
 }
 void retro_reset(void){
     elapsed=frame=previous=quit_hold=playing=step=cursor=track=bank=remaining=limit=0;
-    brush[0]=brush[1]=(struct Event){1,0,0};
+    silence();
+    for(int i=0;i<4;i++)brush[i]=(struct Event){1,0,0};
 }
 bool retro_load_game(const struct game_info *g){
     int fmt=2;
@@ -186,7 +234,7 @@ void retro_set_audio_sample(void(*f)(int16_t,int16_t)){sample=f;}
 void retro_set_audio_sample_batch(size_t(*f)(const int16_t*,size_t)){audio=f;}
 void retro_set_input_poll(void(*f)(void)){poll=f;}
 void retro_set_input_state(int16_t(*f)(unsigned,unsigned,unsigned,unsigned)){input=f;}
-void retro_get_system_info(struct system_info *s){*s=(struct system_info){"Pocket Studio","0.1","wav",false,false};}
+void retro_get_system_info(struct system_info *s){*s=(struct system_info){"Pocket Studio","0.2","wav",false,false};}
 void retro_get_system_av_info(struct av_info *s){*s=(struct av_info){{640,480,640,480,4.f/3},{60,32000}};}
 void *retro_get_memory_data(unsigned id){return id==0?&song:0;}
 size_t retro_get_memory_size(unsigned id){return id==0?sizeof song:0;}
@@ -197,7 +245,7 @@ void retro_unload_game(void){}
 unsigned retro_get_region(void){return 0;}
 size_t retro_serialize_size(void){return sizeof song;}
 bool retro_serialize(void *p,size_t n){if(n<sizeof song)return false;__builtin_memcpy(p,&song,sizeof song);return true;}
-bool retro_unserialize(const void *p,size_t n){if(n!=sizeof song)return false;struct Song tmp;__builtin_memcpy(&tmp,p,n);if(tmp.magic!=MAGIC || tmp.bpm<40 || tmp.bpm>240)return false;song=tmp;retro_reset();return true;}
+bool retro_unserialize(const void *p,size_t n){if(n!=sizeof song && n!=offsetof(struct Song,extra))return false;struct Song tmp={0};__builtin_memcpy(&tmp,p,n);if(tmp.magic!=MAGIC || tmp.bpm<40 || tmp.bpm>240)return false;song=tmp;retro_reset();return true;}
 void retro_set_controller_port_device(unsigned p,unsigned d){(void)p;(void)d;}
 void retro_cheat_reset(void){}
 void retro_cheat_set(unsigned i,bool e,const char *s){(void)i;(void)e;(void)s;}
